@@ -1,0 +1,31 @@
+package com.im.common;
+
+import java.io.Serializable;
+
+public enum MessageType implements Serializable {
+    LOGIN_REQUEST,
+    LOGIN_RESPONSE,
+    REGISTER_REQUEST,
+    REGISTER_RESPONSE,
+    LOGOUT_REQUEST,
+    LOGOUT_RESPONSE,
+    
+    ADD_FRIEND_REQUEST,
+    ADD_FRIEND_RESPONSE,
+    FRIEND_LIST_REQUEST,
+    FRIEND_LIST_RESPONSE,
+    DELETE_FRIEND_REQUEST,
+    DELETE_FRIEND_RESPONSE,
+    
+    PRIVATE_MESSAGE,
+    GROUP_MESSAGE,
+    
+    STATUS_UPDATE,
+    FRIEND_STATUS_UPDATE,
+    
+    HISTORY_REQUEST,
+    HISTORY_RESPONSE,
+    
+    HEARTBEAT,
+    ERROR
+}
