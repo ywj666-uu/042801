@@ -14,6 +14,9 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class ClientHandler implements Runnable {
     private static final int HEARTBEAT_TIMEOUT = 30000;
@@ -35,6 +38,13 @@ public class ClientHandler implements Runnable {
     private final AtomicInteger retryCount;
     private final AtomicInteger consecutiveReadErrors;
     
+    private final ReadWriteLock streamLock;
+    private final Lock streamReadLock;
+    private final Lock streamWriteLock;
+    
+    private Thread heartbeatMonitorThread;
+    private final Object heartbeatLock;
+    
     private volatile long lastHeartbeatTime;
     
     public ClientHandler(Socket socket) {
@@ -42,10 +52,19 @@ public class ClientHandler implements Runnable {
         this.userService = UserService.getInstance();
         this.messageService = MessageService.getInstance();
         this.messageRouter = MessageRouter.getInstance();
+        
         this.running = new AtomicBoolean(true);
         this.connected = new AtomicBoolean(false);
         this.retryCount = new AtomicInteger(0);
         this.consecutiveReadErrors = new AtomicInteger(0);
+        
+        this.streamLock = new ReentrantReadWriteLock();
+        this.streamReadLock = streamLock.readLock();
+        this.streamWriteLock = streamLock.writeLock();
+        
+        this.heartbeatLock = new Object();
+        this.heartbeatMonitorThread = null;
+        
         this.lastHeartbeatTime = System.currentTimeMillis();
     }
     
@@ -71,69 +90,119 @@ public class ClientHandler implements Runnable {
     }
     
     private boolean initializeStreams() {
+        streamWriteLock.lock();
         try {
-            socket.setSoTimeout(SOCKET_TIMEOUT);
-            socket.setKeepAlive(true);
-            
-            out = new ObjectOutputStream(socket.getOutputStream());
-            out.flush();
-            
-            in = new ObjectInputStream(socket.getInputStream());
-            
-            if (out == null || in == null) {
-                System.err.println("Object streams initialization failed - null stream detected");
+            try {
+                socket.setSoTimeout(SOCKET_TIMEOUT);
+                socket.setKeepAlive(true);
+                
+                out = new ObjectOutputStream(socket.getOutputStream());
+                out.flush();
+                
+                in = new ObjectInputStream(socket.getInputStream());
+                
+                if (out == null || in == null) {
+                    System.err.println("Object streams initialization failed - null stream detected");
+                    return false;
+                }
+                
+                return true;
+                
+            } catch (IOException e) {
+                System.err.println("Failed to initialize object streams: " + e.getMessage());
                 return false;
             }
-            
-            return true;
-            
-        } catch (IOException e) {
-            System.err.println("Failed to initialize object streams: " + e.getMessage());
-            return false;
+        } finally {
+            streamWriteLock.unlock();
         }
     }
     
     private void startHeartbeatMonitor() {
-        Thread heartbeatMonitor = new Thread(() -> {
-            while (running.get() && connected.get()) {
-                try {
-                    Thread.sleep(HEARTBEAT_TIMEOUT / 2);
-                    
-                    long now = System.currentTimeMillis();
-                    long elapsed = now - lastHeartbeatTime;
-                    
-                    if (elapsed > HEARTBEAT_TIMEOUT) {
-                        System.err.println("Heartbeat timeout for user: " + currentUser);
-                        running.set(false);
+        synchronized (heartbeatLock) {
+            if (heartbeatMonitorThread != null && heartbeatMonitorThread.isAlive()) {
+                System.err.println("Heartbeat monitor already running, skipping start");
+                return;
+            }
+            
+            heartbeatMonitorThread = new Thread(() -> {
+                while (!Thread.currentThread().isInterrupted() && 
+                       running.get() && connected.get()) {
+                    try {
+                        Thread.sleep(HEARTBEAT_TIMEOUT / 2);
+                        
+                        if (!running.get() || !connected.get()) {
+                            break;
+                        }
+                        
+                        synchronized (heartbeatLock) {
+                            long now = System.currentTimeMillis();
+                            long elapsed = now - lastHeartbeatTime;
+                            
+                            if (elapsed > HEARTBEAT_TIMEOUT) {
+                                System.err.println("Heartbeat timeout for user: " + 
+                                    (currentUser != null ? currentUser : socket.getInetAddress()));
+                                running.set(false);
+                                break;
+                            }
+                        }
+                        
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
                         break;
                     }
-                    
+                }
+            }, "Heartbeat-Monitor-" + socket.getInetAddress());
+            
+            heartbeatMonitorThread.setDaemon(true);
+            heartbeatMonitorThread.start();
+        }
+    }
+    
+    private void stopHeartbeatMonitor() {
+        synchronized (heartbeatLock) {
+            if (heartbeatMonitorThread != null && heartbeatMonitorThread.isAlive()) {
+                heartbeatMonitorThread.interrupt();
+                try {
+                    heartbeatMonitorThread.join(2000);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    break;
+                }
+                if (heartbeatMonitorThread.isAlive()) {
+                    System.err.println("Warning: Heartbeat monitor thread did not terminate gracefully");
                 }
             }
-        }, "Heartbeat-Monitor-" + socket.getInetAddress());
-        heartbeatMonitor.setDaemon(true);
-        heartbeatMonitor.start();
+            heartbeatMonitorThread = null;
+        }
     }
     
     private void mainReadLoop() {
-        while (running.get()) {
+        while (running.get() && connected.get()) {
+            if (!running.get() || !connected.get()) {
+                break;
+            }
+            
             try {
                 Object obj = readObjectWithRetry();
+                
+                if (!running.get() || !connected.get()) {
+                    break;
+                }
                 
                 if (obj == null) {
                     int errors = consecutiveReadErrors.incrementAndGet();
                     if (errors >= MAX_RETRY_COUNT) {
                         System.err.println("Too many consecutive read errors, disconnecting");
+                        running.set(false);
                         break;
                     }
                     continue;
                 }
                 
                 consecutiveReadErrors.set(0);
-                lastHeartbeatTime = System.currentTimeMillis();
+                
+                synchronized (heartbeatLock) {
+                    lastHeartbeatTime = System.currentTimeMillis();
+                }
                 
                 if (obj instanceof Message) {
                     Message msg = (Message) obj;
@@ -147,6 +216,7 @@ public class ClientHandler implements Runnable {
                 if (running.get()) {
                     System.err.println("Socket error: " + e.getMessage());
                 }
+                running.set(false);
                 break;
                 
             } catch (IOException | ClassNotFoundException e) {
@@ -155,6 +225,7 @@ public class ClientHandler implements Runnable {
                     int errors = consecutiveReadErrors.incrementAndGet();
                     if (errors >= MAX_RETRY_COUNT) {
                         System.err.println("Too many errors, disconnecting client");
+                        running.set(false);
                         break;
                     }
                 }
@@ -165,18 +236,50 @@ public class ClientHandler implements Runnable {
     private Object readObjectWithRetry() throws IOException, ClassNotFoundException {
         int localRetry = 0;
         
-        while (localRetry < MAX_RETRY_COUNT && running.get()) {
+        while (localRetry < MAX_RETRY_COUNT && running.get() && connected.get()) {
+            if (!running.get() || !connected.get()) {
+                return null;
+            }
+            
             try {
-                if (in == null) {
-                    System.err.println("ObjectInputStream is null, attempting to reinitialize");
-                    if (!reinitializeStreams()) {
-                        localRetry++;
-                        Thread.sleep(RETRY_INTERVAL);
-                        continue;
+                streamReadLock.lock();
+                try {
+                    if (in == null) {
+                        System.err.println("ObjectInputStream is null, attempting to reinitialize");
+                        streamReadLock.unlock();
+                        
+                        if (!running.get() || !connected.get()) {
+                            return null;
+                        }
+                        
+                        if (!reinitializeStreams()) {
+                            localRetry++;
+                            if (running.get() && connected.get()) {
+                                try {
+                                    Thread.sleep(RETRY_INTERVAL);
+                                } catch (InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                    throw new IOException("Interrupted during retry sleep", ie);
+                                }
+                            }
+                            continue;
+                        }
+                        
+                        streamReadLock.lock();
+                    }
+                    
+                    if (in == null) {
+                        return null;
+                    }
+                    
+                    Object result = in.readObject();
+                    return result;
+                    
+                } finally {
+                    if (streamReadLock.tryLock()) {
+                        streamReadLock.unlock();
                     }
                 }
-                
-                return in.readObject();
                 
             } catch (SocketTimeoutException e) {
                 return null;
@@ -185,9 +288,18 @@ public class ClientHandler implements Runnable {
                 localRetry++;
                 System.err.println("Read error (attempt " + localRetry + "/" + MAX_RETRY_COUNT + "): " + e.getMessage());
                 
+                if (!running.get() || !connected.get()) {
+                    return null;
+                }
+                
                 if (localRetry < MAX_RETRY_COUNT) {
                     try {
                         Thread.sleep(RETRY_INTERVAL);
+                        
+                        if (!running.get() || !connected.get()) {
+                            return null;
+                        }
+                        
                         if (reinitializeStreams()) {
                             continue;
                         }
@@ -206,31 +318,69 @@ public class ClientHandler implements Runnable {
     }
     
     private boolean reinitializeStreams() {
-        try {
-            if (out != null) {
-                try {
-                    out.close();
-                } catch (IOException ignored) {}
-            }
-            if (in != null) {
-                try {
-                    in.close();
-                } catch (IOException ignored) {}
-            }
-            
-            out = new ObjectOutputStream(socket.getOutputStream());
-            out.flush();
-            in = new ObjectInputStream(socket.getInputStream());
-            
-            return out != null && in != null;
-            
-        } catch (IOException e) {
-            System.err.println("Failed to reinitialize streams: " + e.getMessage());
+        if (!running.get() || !connected.get()) {
             return false;
+        }
+        
+        streamWriteLock.lock();
+        try {
+            if (!running.get() || !connected.get()) {
+                return false;
+            }
+            
+            System.err.println("Attempting to reinitialize streams...");
+            
+            try {
+                if (out != null) {
+                    try {
+                        out.close();
+                    } catch (IOException ignored) {}
+                    out = null;
+                }
+                if (in != null) {
+                    try {
+                        in.close();
+                    } catch (IOException ignored) {}
+                    in = null;
+                }
+                
+                if (!running.get() || !connected.get()) {
+                    return false;
+                }
+                
+                if (socket == null || socket.isClosed()) {
+                    System.err.println("Socket is null or closed, cannot reinitialize streams");
+                    return false;
+                }
+                
+                out = new ObjectOutputStream(socket.getOutputStream());
+                out.flush();
+                in = new ObjectInputStream(socket.getInputStream());
+                
+                boolean success = (out != null && in != null);
+                
+                if (success) {
+                    System.err.println("Streams reinitialized successfully");
+                } else {
+                    System.err.println("Stream reinitialization resulted in null streams");
+                }
+                
+                return success;
+                
+            } catch (IOException e) {
+                System.err.println("Failed to reinitialize streams: " + e.getMessage());
+                return false;
+            }
+        } finally {
+            streamWriteLock.unlock();
         }
     }
     
     private void processMessage(Message msg) {
+        if (!running.get() || !connected.get()) {
+            return;
+        }
+        
         if (msg == null || msg.getType() == null) {
             System.err.println("Invalid message received: null or null type");
             return;
@@ -276,11 +426,17 @@ public class ClientHandler implements Runnable {
             }
         } catch (Exception e) {
             System.err.println("Error processing message type " + msg.getType() + ": " + e.getMessage());
-            sendError("内部错误: " + e.getMessage());
+            if (running.get() && connected.get()) {
+                sendError("内部错误: " + e.getMessage());
+            }
         }
     }
     
     private void handleLogin(Message msg) {
+        if (!running.get() || !connected.get()) {
+            return;
+        }
+        
         String username = msg.getFromUser();
         String password = msg.getContent();
         
@@ -290,6 +446,10 @@ public class ClientHandler implements Runnable {
         }
         
         UserService.LoginResult result = userService.login(username, password);
+        
+        if (!running.get() || !connected.get()) {
+            return;
+        }
         
         if (result.success && result.user != null) {
             currentUser = username;
@@ -304,6 +464,10 @@ public class ClientHandler implements Runnable {
     }
     
     private void sendLoginResponse(boolean success, String message, User user) {
+        if (!running.get() || !connected.get()) {
+            return;
+        }
+        
         Message response = new Message();
         response.setType(MessageType.LOGIN_RESPONSE);
         response.setToUser(user != null ? user.getUsername() : null);
@@ -317,6 +481,10 @@ public class ClientHandler implements Runnable {
     }
     
     private void handleRegister(Message msg) {
+        if (!running.get() || !connected.get()) {
+            return;
+        }
+        
         String username = msg.getFromUser();
         String content = msg.getContent();
         
@@ -330,10 +498,17 @@ public class ClientHandler implements Runnable {
         String nickname = parts.length > 1 ? parts[1] : username;
         
         UserService.RegisterResult result = userService.register(username, password, nickname);
-        sendRegisterResponse(result.success, result.message);
+        
+        if (running.get() && connected.get()) {
+            sendRegisterResponse(result.success, result.message);
+        }
     }
     
     private void sendRegisterResponse(boolean success, String message) {
+        if (!running.get() || !connected.get()) {
+            return;
+        }
+        
         Message response = new Message();
         response.setType(MessageType.REGISTER_RESPONSE);
         response.setContent(message);
@@ -346,12 +521,19 @@ public class ClientHandler implements Runnable {
             userService.markUserOffline(currentUser);
         }
         
-        Message response = new Message(MessageType.LOGOUT_RESPONSE, "server", currentUser, "SUCCESS");
-        sendMessage(response);
+        if (running.get() && connected.get()) {
+            Message response = new Message(MessageType.LOGOUT_RESPONSE, "server", currentUser, "SUCCESS");
+            sendMessage(response);
+        }
+        
         running.set(false);
     }
     
     private void handleAddFriend(Message msg) {
+        if (!running.get() || !connected.get()) {
+            return;
+        }
+        
         if (currentUser == null) {
             sendError("请先登录");
             return;
@@ -365,6 +547,10 @@ public class ClientHandler implements Runnable {
         
         UserService.AddFriendResult result = userService.addFriend(currentUser, friendUsername);
         
+        if (!running.get() || !connected.get()) {
+            return;
+        }
+        
         Message response = new Message();
         response.setType(MessageType.ADD_FRIEND_RESPONSE);
         response.setFromUser(currentUser);
@@ -372,7 +558,7 @@ public class ClientHandler implements Runnable {
         response.setContent(result.success ? "SUCCESS" : result.message);
         sendMessage(response);
         
-        if (result.success && result.friendOnline) {
+        if (result.success && result.friendOnline && running.get() && connected.get()) {
             Message notifyMsg = new Message(
                 MessageType.ADD_FRIEND_REQUEST,
                 currentUser,
@@ -384,12 +570,20 @@ public class ClientHandler implements Runnable {
     }
     
     private void handleFriendList(Message msg) {
+        if (!running.get() || !connected.get()) {
+            return;
+        }
+        
         if (currentUser == null) {
             sendError("请先登录");
             return;
         }
         
         String friendListStr = userService.getFriendList(currentUser);
+        
+        if (!running.get() || !connected.get()) {
+            return;
+        }
         
         Message response = new Message(
             MessageType.FRIEND_LIST_RESPONSE,
@@ -401,6 +595,10 @@ public class ClientHandler implements Runnable {
     }
     
     private void handleDeleteFriend(Message msg) {
+        if (!running.get() || !connected.get()) {
+            return;
+        }
+        
         if (currentUser == null) {
             sendError("请先登录");
             return;
@@ -414,6 +612,10 @@ public class ClientHandler implements Runnable {
         
         boolean success = userService.deleteFriend(currentUser, friendUsername);
         
+        if (!running.get() || !connected.get()) {
+            return;
+        }
+        
         Message response = new Message(
             MessageType.DELETE_FRIEND_RESPONSE,
             currentUser,
@@ -424,6 +626,10 @@ public class ClientHandler implements Runnable {
     }
     
     private void handlePrivateMessage(Message msg) {
+        if (!running.get() || !connected.get()) {
+            return;
+        }
+        
         if (currentUser == null) {
             sendError("请先登录");
             return;
@@ -437,12 +643,20 @@ public class ClientHandler implements Runnable {
         
         MessageService.SendMessageResult result = messageService.sendPrivateMessage(msg, currentUser);
         
+        if (!running.get() || !connected.get()) {
+            return;
+        }
+        
         Message ack = new Message(MessageType.PRIVATE_MESSAGE, "server", currentUser, result.saved ? "SENT" : "FAILED");
         ack.setToUser(toUser);
         sendMessage(ack);
     }
     
     private void handleGroupMessage(Message msg) {
+        if (!running.get() || !connected.get()) {
+            return;
+        }
+        
         if (currentUser == null) {
             sendError("请先登录");
             return;
@@ -450,12 +664,20 @@ public class ClientHandler implements Runnable {
         
         MessageService.SendMessageResult result = messageService.sendGroupMessage(msg, currentUser);
         
+        if (!running.get() || !connected.get()) {
+            return;
+        }
+        
         Message ack = new Message(MessageType.GROUP_MESSAGE, "server", currentUser, result.saved ? "SENT" : "FAILED");
         ack.setGroupId(msg.getGroupId());
         sendMessage(ack);
     }
     
     private void handleStatusUpdate(Message msg) {
+        if (!running.get() || !connected.get()) {
+            return;
+        }
+        
         if (currentUser == null) {
             sendError("请先登录");
             return;
@@ -472,6 +694,10 @@ public class ClientHandler implements Runnable {
             userService.updateStatus(currentUser, status);
             notifyFriendsStatusChange(currentUser, status);
             
+            if (!running.get() || !connected.get()) {
+                return;
+            }
+            
             Message response = new Message(
                 MessageType.STATUS_UPDATE,
                 "server",
@@ -481,11 +707,17 @@ public class ClientHandler implements Runnable {
             sendMessage(response);
             
         } catch (IllegalArgumentException e) {
-            sendError("无效的状态值: " + statusStr);
+            if (running.get() && connected.get()) {
+                sendError("无效的状态值: " + statusStr);
+            }
         }
     }
     
     private void handleHistoryRequest(Message msg) {
+        if (!running.get() || !connected.get()) {
+            return;
+        }
+        
         if (currentUser == null) {
             sendError("请先登录");
             return;
@@ -506,7 +738,14 @@ public class ClientHandler implements Runnable {
         }
         
         for (Message m : history) {
+            if (!running.get() || !connected.get()) {
+                return;
+            }
             sendMessage(m);
+        }
+        
+        if (!running.get() || !connected.get()) {
+            return;
         }
         
         Message endMsg = new Message(
@@ -519,9 +758,14 @@ public class ClientHandler implements Runnable {
     }
     
     private void handleHeartbeat(Message msg) {
-        lastHeartbeatTime = System.currentTimeMillis();
-        Message response = new Message(MessageType.HEARTBEAT, "server", currentUser, "pong");
-        sendMessage(response);
+        synchronized (heartbeatLock) {
+            lastHeartbeatTime = System.currentTimeMillis();
+        }
+        
+        if (running.get() && connected.get()) {
+            Message response = new Message(MessageType.HEARTBEAT, "server", currentUser, "pong");
+            sendMessage(response);
+        }
     }
     
     private void notifyFriendsStatusChange(String username, UserStatus status) {
@@ -543,6 +787,9 @@ public class ClientHandler implements Runnable {
     private void sendOfflineMessages(String username) {
         List<Message> offlineMsgs = messageService.getOfflineMessages(username);
         for (Message msg : offlineMsgs) {
+            if (!running.get() || !connected.get()) {
+                return;
+            }
             sendMessage(msg);
             if (msg.getTimestamp() != null) {
                 messageService.markMessageAsRead(msg.getTimestamp().getTime());
@@ -551,6 +798,10 @@ public class ClientHandler implements Runnable {
     }
     
     private void sendError(String errorMsg) {
+        if (!running.get() || !connected.get()) {
+            return;
+        }
+        
         Message response = new Message(MessageType.ERROR, "server", currentUser, errorMsg);
         sendMessage(response);
     }
@@ -561,12 +812,23 @@ public class ClientHandler implements Runnable {
             return;
         }
         
-        if (out == null) {
-            System.err.println("ObjectOutputStream is null, cannot send message");
+        if (!running.get() || !connected.get()) {
+            System.err.println("Cannot send message - handler not running or not connected");
             return;
         }
         
-        synchronized (out) {
+        streamWriteLock.lock();
+        try {
+            if (!running.get() || !connected.get()) {
+                return;
+            }
+            
+            if (out == null) {
+                System.err.println("ObjectOutputStream is null, cannot send message");
+                connected.set(false);
+                return;
+            }
+            
             try {
                 out.writeObject(msg);
                 out.flush();
@@ -574,33 +836,47 @@ public class ClientHandler implements Runnable {
                 System.err.println("Failed to send message: " + e.getMessage());
                 connected.set(false);
             }
+        } finally {
+            streamWriteLock.unlock();
         }
     }
     
     private void cleanup() {
+        System.err.println("Starting cleanup for client: " + 
+            (currentUser != null ? currentUser : socket.getInetAddress()));
+        
         running.set(false);
         connected.set(false);
+        
+        stopHeartbeatMonitor();
         
         if (currentUser != null) {
             try {
                 userService.markUserOffline(currentUser);
                 notifyFriendsStatusChange(currentUser, UserStatus.OFFLINE);
             } catch (Exception e) {
-                System.err.println("Error during cleanup: " + e.getMessage());
+                System.err.println("Error during user cleanup: " + e.getMessage());
             }
         }
         
+        streamWriteLock.lock();
         try {
             if (in != null) {
-                in.close();
+                try {
+                    in.close();
+                } catch (IOException ignored) {}
+                in = null;
             }
-        } catch (IOException ignored) {}
-        
-        try {
+            
             if (out != null) {
-                out.close();
+                try {
+                    out.close();
+                } catch (IOException ignored) {}
+                out = null;
             }
-        } catch (IOException ignored) {}
+        } finally {
+            streamWriteLock.unlock();
+        }
         
         try {
             if (socket != null && !socket.isClosed()) {
@@ -608,7 +884,8 @@ public class ClientHandler implements Runnable {
             }
         } catch (IOException ignored) {}
         
-        System.out.println("Client disconnected: " + (currentUser != null ? currentUser : socket.getInetAddress()));
+        System.out.println("Client disconnected: " + 
+            (currentUser != null ? currentUser : socket.getInetAddress()));
     }
     
     public String getCurrentUser() {
