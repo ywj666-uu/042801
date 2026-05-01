@@ -1,0 +1,205 @@
+syntax = "proto3";
+
+package com.im.protocol;
+
+option java_package = "com.im.protocol";
+option java_outer_classname = "IMProtocol";
+option java_multiple_files = true;
+
+enum MessageType {
+    MESSAGE_TYPE_UNSPECIFIED = 0;
+    LOGIN_REQUEST = 1;
+    LOGIN_RESPONSE = 2;
+    REGISTER_REQUEST = 3;
+    REGISTER_RESPONSE = 4;
+    LOGOUT_REQUEST = 5;
+    LOGOUT_RESPONSE = 6;
+    
+    ADD_FRIEND_REQUEST = 7;
+    ADD_FRIEND_RESPONSE = 8;
+    FRIEND_LIST_REQUEST = 9;
+    FRIEND_LIST_RESPONSE = 10;
+    DELETE_FRIEND_REQUEST = 11;
+    DELETE_FRIEND_RESPONSE = 12;
+    
+    PRIVATE_MESSAGE = 13;
+    GROUP_MESSAGE = 14;
+    
+    STATUS_UPDATE = 15;
+    FRIEND_STATUS_UPDATE = 16;
+    
+    HISTORY_REQUEST = 17;
+    HISTORY_RESPONSE = 18;
+    
+    HEARTBEAT = 19;
+    ERROR = 20;
+}
+
+enum UserStatus {
+    USER_STATUS_UNSPECIFIED = 0;
+    ONLINE = 1;
+    OFFLINE = 2;
+    INVISIBLE = 3;
+}
+
+message LoginRequest {
+    string username = 1;
+    string password = 2;
+}
+
+message LoginResponse {
+    bool success = 1;
+    string message = 2;
+    string username = 3;
+    string nickname = 4;
+    UserStatus status = 5;
+}
+
+message RegisterRequest {
+    string username = 1;
+    string password = 2;
+    string nickname = 3;
+}
+
+message RegisterResponse {
+    bool success = 1;
+    string message = 2;
+}
+
+message LogoutRequest {
+    string username = 1;
+}
+
+message LogoutResponse {
+    bool success = 1;
+    string message = 2;
+}
+
+message AddFriendRequest {
+    string from_user = 1;
+    string to_user = 2;
+    string message = 3;
+}
+
+message AddFriendResponse {
+    bool success = 1;
+    string message = 2;
+    string friend_username = 3;
+}
+
+message FriendInfo {
+    string username = 1;
+    string nickname = 2;
+    UserStatus status = 3;
+}
+
+message FriendListRequest {
+    string username = 1;
+}
+
+message FriendListResponse {
+    repeated FriendInfo friends = 1;
+}
+
+message DeleteFriendRequest {
+    string username = 1;
+    string friend_username = 2;
+}
+
+message DeleteFriendResponse {
+    bool success = 1;
+    string message = 2;
+}
+
+message ChatMessage {
+    int64 id = 1;
+    string from_user = 2;
+    string to_user = 3;
+    string group_id = 4;
+    string content = 5;
+    int64 timestamp = 6;
+    bool is_read = 7;
+    MessageType type = 8;
+}
+
+message GroupInfo {
+    string group_id = 1;
+    string group_name = 2;
+    string creator = 3;
+    int64 create_time = 4;
+    repeated string members = 5;
+}
+
+message StatusUpdateRequest {
+    string username = 1;
+    UserStatus status = 2;
+}
+
+message StatusUpdateResponse {
+    bool success = 1;
+    string message = 2;
+}
+
+message FriendStatusUpdate {
+    string username = 1;
+    UserStatus status = 2;
+}
+
+message HistoryRequest {
+    string username = 1;
+    string target_user = 2;
+    string group_id = 3;
+    int32 limit = 4;
+}
+
+message HistoryResponse {
+    repeated ChatMessage messages = 1;
+    bool has_more = 2;
+}
+
+message Heartbeat {
+    string username = 1;
+    int64 timestamp = 2;
+}
+
+message ErrorMessage {
+    int32 code = 1;
+    string message = 2;
+}
+
+message IMPacket {
+    int32 version = 1;
+    MessageType type = 2;
+    int32 sequence = 3;
+    string from = 4;
+    string to = 5;
+    
+    oneof payload {
+        LoginRequest login_request = 10;
+        LoginResponse login_response = 11;
+        RegisterRequest register_request = 12;
+        RegisterResponse register_response = 13;
+        LogoutRequest logout_request = 14;
+        LogoutResponse logout_response = 15;
+        
+        AddFriendRequest add_friend_request = 20;
+        AddFriendResponse add_friend_response = 21;
+        FriendListRequest friend_list_request = 22;
+        FriendListResponse friend_list_response = 23;
+        DeleteFriendRequest delete_friend_request = 24;
+        DeleteFriendResponse delete_friend_response = 25;
+        
+        ChatMessage chat_message = 30;
+        GroupInfo group_info = 31;
+        
+        StatusUpdateRequest status_update_request = 40;
+        StatusUpdateResponse status_update_response = 41;
+        FriendStatusUpdate friend_status_update = 42;
+        
+        HistoryRequest history_request = 50;
+        HistoryResponse history_response = 51;
+        
+        Heartbeat heartbeat = 60;
+        ErrorMessage error_message = 61;
+    }
+}
