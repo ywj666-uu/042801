@@ -4,6 +4,7 @@ import com.im.common.*;
 import com.im.server.service.MessageService;
 import com.im.server.service.UserService;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
@@ -13,15 +14,9 @@ import java.net.SocketTimeoutException;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReadWriteLock;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class ClientHandler implements Runnable {
     private static final int HEARTBEAT_TIMEOUT = 30000;
-    private static final int MAX_RETRY_COUNT = 3;
-    private static final int RETRY_INTERVAL = 1000;
     private static final int SOCKET_TIMEOUT = 5000;
     
     private final Socket socket;
@@ -35,15 +30,12 @@ public class ClientHandler implements Runnable {
     
     private final AtomicBoolean running;
     private final AtomicBoolean connected;
-    private final AtomicInteger retryCount;
-    private final AtomicInteger consecutiveReadErrors;
     
-    private final ReadWriteLock streamLock;
-    private final Lock streamReadLock;
-    private final Lock streamWriteLock;
+    private final Object inLock = new Object();
+    private final Object outLock = new Object();
     
     private Thread heartbeatMonitorThread;
-    private final Object heartbeatLock;
+    private final Object heartbeatLock = new Object();
     
     private volatile long lastHeartbeatTime;
     
@@ -55,15 +47,6 @@ public class ClientHandler implements Runnable {
         
         this.running = new AtomicBoolean(true);
         this.connected = new AtomicBoolean(false);
-        this.retryCount = new AtomicInteger(0);
-        this.consecutiveReadErrors = new AtomicInteger(0);
-        
-        this.streamLock = new ReentrantReadWriteLock();
-        this.streamReadLock = streamLock.readLock();
-        this.streamWriteLock = streamLock.writeLock();
-        
-        this.heartbeatLock = new Object();
-        this.heartbeatMonitorThread = null;
         
         this.lastHeartbeatTime = System.currentTimeMillis();
     }
@@ -90,37 +73,30 @@ public class ClientHandler implements Runnable {
     }
     
     private boolean initializeStreams() {
-        streamWriteLock.lock();
-        try {
-            try {
-                socket.setSoTimeout(SOCKET_TIMEOUT);
-                socket.setKeepAlive(true);
-                
-                out = new ObjectOutputStream(socket.getOutputStream());
-                out.flush();
-                
-                in = new ObjectInputStream(socket.getInputStream());
-                
-                if (out == null || in == null) {
-                    System.err.println("Object streams initialization failed - null stream detected");
+        synchronized (outLock) {
+            synchronized (inLock) {
+                try {
+                    socket.setSoTimeout(SOCKET_TIMEOUT);
+                    socket.setKeepAlive(true);
+                    
+                    out = new ObjectOutputStream(socket.getOutputStream());
+                    out.flush();
+                    
+                    in = new ObjectInputStream(socket.getInputStream());
+                    
+                    return out != null && in != null;
+                    
+                } catch (IOException e) {
+                    System.err.println("Failed to initialize object streams: " + e.getMessage());
                     return false;
                 }
-                
-                return true;
-                
-            } catch (IOException e) {
-                System.err.println("Failed to initialize object streams: " + e.getMessage());
-                return false;
             }
-        } finally {
-            streamWriteLock.unlock();
         }
     }
     
     private void startHeartbeatMonitor() {
         synchronized (heartbeatLock) {
             if (heartbeatMonitorThread != null && heartbeatMonitorThread.isAlive()) {
-                System.err.println("Heartbeat monitor already running, skipping start");
                 return;
             }
             
@@ -135,8 +111,7 @@ public class ClientHandler implements Runnable {
                         }
                         
                         synchronized (heartbeatLock) {
-                            long now = System.currentTimeMillis();
-                            long elapsed = now - lastHeartbeatTime;
+                            long elapsed = System.currentTimeMillis() - lastHeartbeatTime;
                             
                             if (elapsed > HEARTBEAT_TIMEOUT) {
                                 System.err.println("Heartbeat timeout for user: " + 
@@ -167,9 +142,6 @@ public class ClientHandler implements Runnable {
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
-                if (heartbeatMonitorThread.isAlive()) {
-                    System.err.println("Warning: Heartbeat monitor thread did not terminate gracefully");
-                }
             }
             heartbeatMonitorThread = null;
         }
@@ -181,198 +153,75 @@ public class ClientHandler implements Runnable {
                 break;
             }
             
-            try {
-                Object obj = readObjectWithRetry();
-                
+            Object obj = null;
+            
+            synchronized (inLock) {
                 if (!running.get() || !connected.get()) {
                     break;
                 }
                 
-                if (obj == null) {
-                    int errors = consecutiveReadErrors.incrementAndGet();
-                    if (errors >= MAX_RETRY_COUNT) {
-                        System.err.println("Too many consecutive read errors, disconnecting");
+                if (in == null) {
+                    System.err.println("ObjectInputStream is null, closing connection");
+                    running.set(false);
+                    break;
+                }
+                
+                try {
+                    obj = in.readObject();
+                    
+                } catch (SocketTimeoutException e) {
+                    continue;
+                    
+                } catch (SocketException e) {
+                    if (running.get()) {
+                        System.err.println("Socket connection closed: " + e.getMessage());
+                    }
+                    running.set(false);
+                    break;
+                    
+                } catch (EOFException e) {
+                    if (running.get()) {
+                        System.err.println("Client disconnected (EOF)");
+                    }
+                    running.set(false);
+                    break;
+                    
+                } catch (IOException e) {
+                    if (running.get()) {
+                        System.err.println("IO error reading message: " + e.getMessage());
+                    }
+                    
+                    if (socket.isClosed() || !socket.isConnected()) {
+                        System.err.println("Socket is closed, terminating connection");
                         running.set(false);
                         break;
                     }
+                    
+                    running.set(false);
+                    break;
+                    
+                } catch (ClassNotFoundException e) {
+                    System.err.println("Class not found: " + e.getMessage());
                     continue;
                 }
-                
-                consecutiveReadErrors.set(0);
-                
-                synchronized (heartbeatLock) {
-                    lastHeartbeatTime = System.currentTimeMillis();
-                }
-                
-                if (obj instanceof Message) {
-                    Message msg = (Message) obj;
-                    processMessage(msg);
-                }
-                
-            } catch (SocketTimeoutException e) {
-                continue;
-                
-            } catch (SocketException e) {
-                if (running.get()) {
-                    System.err.println("Socket error: " + e.getMessage());
-                }
-                running.set(false);
+            }
+            
+            if (!running.get() || !connected.get()) {
                 break;
-                
-            } catch (IOException | ClassNotFoundException e) {
-                if (running.get()) {
-                    System.err.println("Read loop error: " + e.getMessage());
-                    int errors = consecutiveReadErrors.incrementAndGet();
-                    if (errors >= MAX_RETRY_COUNT) {
-                        System.err.println("Too many errors, disconnecting client");
-                        running.set(false);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    
-    private Object readObjectWithRetry() throws IOException, ClassNotFoundException {
-        int localRetry = 0;
-        
-        while (localRetry < MAX_RETRY_COUNT && running.get() && connected.get()) {
-            if (!running.get() || !connected.get()) {
-                return null;
             }
             
-            try {
-                streamReadLock.lock();
-                try {
-                    if (in == null) {
-                        System.err.println("ObjectInputStream is null, attempting to reinitialize");
-                        streamReadLock.unlock();
-                        
-                        if (!running.get() || !connected.get()) {
-                            return null;
-                        }
-                        
-                        if (!reinitializeStreams()) {
-                            localRetry++;
-                            if (running.get() && connected.get()) {
-                                try {
-                                    Thread.sleep(RETRY_INTERVAL);
-                                } catch (InterruptedException ie) {
-                                    Thread.currentThread().interrupt();
-                                    throw new IOException("Interrupted during retry sleep", ie);
-                                }
-                            }
-                            continue;
-                        }
-                        
-                        streamReadLock.lock();
-                    }
-                    
-                    if (in == null) {
-                        return null;
-                    }
-                    
-                    Object result = in.readObject();
-                    return result;
-                    
-                } finally {
-                    if (streamReadLock.tryLock()) {
-                        streamReadLock.unlock();
-                    }
-                }
-                
-            } catch (SocketTimeoutException e) {
-                return null;
-                
-            } catch (IOException e) {
-                localRetry++;
-                System.err.println("Read error (attempt " + localRetry + "/" + MAX_RETRY_COUNT + "): " + e.getMessage());
-                
-                if (!running.get() || !connected.get()) {
-                    return null;
-                }
-                
-                if (localRetry < MAX_RETRY_COUNT) {
-                    try {
-                        Thread.sleep(RETRY_INTERVAL);
-                        
-                        if (!running.get() || !connected.get()) {
-                            return null;
-                        }
-                        
-                        if (reinitializeStreams()) {
-                            continue;
-                        }
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        throw new IOException("Interrupted during retry", ie);
-                    }
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IOException("Interrupted", e);
-            }
-        }
-        
-        return null;
-    }
-    
-    private boolean reinitializeStreams() {
-        if (!running.get() || !connected.get()) {
-            return false;
-        }
-        
-        streamWriteLock.lock();
-        try {
-            if (!running.get() || !connected.get()) {
-                return false;
+            if (obj == null) {
+                continue;
             }
             
-            System.err.println("Attempting to reinitialize streams...");
-            
-            try {
-                if (out != null) {
-                    try {
-                        out.close();
-                    } catch (IOException ignored) {}
-                    out = null;
-                }
-                if (in != null) {
-                    try {
-                        in.close();
-                    } catch (IOException ignored) {}
-                    in = null;
-                }
-                
-                if (!running.get() || !connected.get()) {
-                    return false;
-                }
-                
-                if (socket == null || socket.isClosed()) {
-                    System.err.println("Socket is null or closed, cannot reinitialize streams");
-                    return false;
-                }
-                
-                out = new ObjectOutputStream(socket.getOutputStream());
-                out.flush();
-                in = new ObjectInputStream(socket.getInputStream());
-                
-                boolean success = (out != null && in != null);
-                
-                if (success) {
-                    System.err.println("Streams reinitialized successfully");
-                } else {
-                    System.err.println("Stream reinitialization resulted in null streams");
-                }
-                
-                return success;
-                
-            } catch (IOException e) {
-                System.err.println("Failed to reinitialize streams: " + e.getMessage());
-                return false;
+            synchronized (heartbeatLock) {
+                lastHeartbeatTime = System.currentTimeMillis();
             }
-        } finally {
-            streamWriteLock.unlock();
+            
+            if (obj instanceof Message) {
+                Message msg = (Message) obj;
+                processMessage(msg);
+            }
         }
     }
     
@@ -382,7 +231,7 @@ public class ClientHandler implements Runnable {
         }
         
         if (msg == null || msg.getType() == null) {
-            System.err.println("Invalid message received: null or null type");
+            System.err.println("Invalid message received");
             return;
         }
         
@@ -425,10 +274,7 @@ public class ClientHandler implements Runnable {
                     System.err.println("Unhandled message type: " + msg.getType());
             }
         } catch (Exception e) {
-            System.err.println("Error processing message type " + msg.getType() + ": " + e.getMessage());
-            if (running.get() && connected.get()) {
-                sendError("内部错误: " + e.getMessage());
-            }
+            System.err.println("Error processing message: " + e.getMessage());
         }
     }
     
@@ -817,8 +663,7 @@ public class ClientHandler implements Runnable {
             return;
         }
         
-        streamWriteLock.lock();
-        try {
+        synchronized (outLock) {
             if (!running.get() || !connected.get()) {
                 return;
             }
@@ -836,8 +681,6 @@ public class ClientHandler implements Runnable {
                 System.err.println("Failed to send message: " + e.getMessage());
                 connected.set(false);
             }
-        } finally {
-            streamWriteLock.unlock();
         }
     }
     
@@ -859,23 +702,22 @@ public class ClientHandler implements Runnable {
             }
         }
         
-        streamWriteLock.lock();
-        try {
-            if (in != null) {
-                try {
-                    in.close();
-                } catch (IOException ignored) {}
-                in = null;
+        synchronized (outLock) {
+            synchronized (inLock) {
+                if (in != null) {
+                    try {
+                        in.close();
+                    } catch (IOException ignored) {}
+                    in = null;
+                }
+                
+                if (out != null) {
+                    try {
+                        out.close();
+                    } catch (IOException ignored) {}
+                    out = null;
+                }
             }
-            
-            if (out != null) {
-                try {
-                    out.close();
-                } catch (IOException ignored) {}
-                out = null;
-            }
-        } finally {
-            streamWriteLock.unlock();
         }
         
         try {
