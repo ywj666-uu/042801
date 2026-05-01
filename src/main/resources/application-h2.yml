@@ -1,0 +1,37 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: im-system
+  
+  datasource:
+    url: jdbc:h2:file:./data/im_system;DB_CLOSE_ON_EXIT=FALSE;AUTO_RECONNECT=TRUE
+    username: sa
+    password: 
+    driver-class-name: org.h2.Driver
+  
+  h2:
+    console:
+      enabled: true
+      path: /h2-console
+  
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: false
+    properties:
+      hibernate:
+        format_sql: true
+        dialect: org.hibernate.dialect.H2Dialect
+
+im:
+  server:
+    port: 8888
+    boss-threads: 1
+    worker-threads: 0
+
+logging:
+  level:
+    com.im: DEBUG
+    io.netty: INFO
